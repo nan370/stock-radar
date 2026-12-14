@@ -802,35 +802,246 @@
     } catch (e) { /* 隐私模式下不可用，忽略 */ }
   }
 
-  function renderTrack() {
-    var keys = Object.keys(localStorage).filter(function (k) { return k.indexOf('screen_hist_') === 0; }).sort();
-    var today = 'screen_hist_' + ymdDash();
-    var prevKey = null;
-    for (var i = keys.length - 1; i >= 0; i--) {
-      if (keys[i] !== today) { prevKey = keys[i]; break; }
+  /* ---------------------------- 入选跟踪池 ----------------------------
+   * 旧口径（2026-10）：只取「除今天以外最新的一份 screen_hist_」，一次只显示
+   * 一个交易日的入选票。第二天整批被下一批顶掉，既看不到连续跟踪，也看不到
+   * 谁已经出局，还会让人误以为只挑了好票展示。
+   *
+   * 新口径（2026-12-14）：
+   *   1) 每个交易日入选的票都进池、按入选日分组「全部」显示，不筛涨跌、不筛收益；
+   *   2) 破止损 / 达目标只用【收盘价】确认，确认当天仍留在池里并标「明日移出」；
+   *   3) 次日第一次打开页面时，把已确认的移出池（归档留计数，用于统计止盈止损）。
+   * 进出池依赖页面被打开，没打开的日子不补算；盘中只做提示，不改状态。
+   */
+  var TRACK_KEY = 'screen_track_v1';
+  var TRACK_MAX = 60;            /* 池上限 60 只：超出时清出最早的未了结记录 */
+
+  /* 判定基准日：盘中/收盘后算今天；盘前与周末回退到最近一个已收盘的交易日 */
+  function refDay() {
+    var s = Feeds.session();
+    if (s.state === 'post' || s.state === 'live') return ymdDash();
+    var d = new Date();
+    do { d.setDate(d.getDate() - 1); } while (d.getDay() === 0 || d.getDay() === 6);
+    return ymdDash(d);
+  }
+
+  function loadPool() {
+    try {
+      var o = JSON.parse(localStorage.getItem(TRACK_KEY) || 'null');
+      if (o && o.items && o.items.length !== undefined) {
+        return { items: o.items, arch: o.arch || [], seeded: o.seeded };
+      }
+    } catch (e) { /* 隐私模式下读不到，按空池处理 */ }
+    return { items: [], arch: [] };
+  }
+
+  /* 落盘时剥掉 cur/chg/warnHit 这些运行时字段，避免把盘中临时价当成事实存下来 */
+  function savePool(pool) {
+    try {
+      if (pool.arch.length > 300) pool.arch = pool.arch.slice(-300);
+      var pick = function (x) {
+        return {
+          code: x.code, name: x.name, date: x.date, lastDate: x.lastDate,
+          dates: x.dates, price: x.price, buyLo: x.buyLo, buyHi: x.buyHi,
+          stop: x.stop, target: x.target, score: x.score, hit: x.hit,
+        };
+      };
+      localStorage.setItem(TRACK_KEY, JSON.stringify({
+        seeded: pool.seeded,
+        items: pool.items.map(pick),
+        arch: pool.arch.map(pick),
+      }));
+    } catch (e) { /* 容量或隐私模式，忽略 */ }
+  }
+
+  /* 用旧的 screen_hist_* 建池，只做一次：这是老用户已有的最多 10 个交易日名单 */
+  function seedPoolFromHist(pool) {
+    if (pool.seeded || pool.items.length) return pool;
+    var today = ymdDash();
+    var keys = Object.keys(localStorage)
+      .filter(function (k) { return k.indexOf('screen_hist_') === 0 && k !== 'screen_hist_' + today; })
+      .sort();
+    var seen = {};
+    keys.forEach(function (k) {
+      var rec;
+      try { rec = JSON.parse(localStorage.getItem(k)); } catch (e) { return; }
+      var day = (rec && rec.date) || k.slice('screen_hist_'.length);
+      ((rec && rec.items) || []).forEach(function (it) {
+        if (!it || !it.code || seen[it.code]) return;
+        seen[it.code] = 1;
+        pool.items.push({
+          code: it.code, name: it.name, date: day, lastDate: day, dates: [day],
+          price: it.price, buyLo: it.buyLo, buyHi: it.buyHi,
+          stop: it.stop, target: it.target, score: it.score, hit: null,
+        });
+      });
+    });
+    pool.seeded = 1;
+    return pool;
+  }
+
+  /* 出池：确认日早于今天的移走；池满时把最早入选的未了结记录归档 */
+  function prunePool(pool) {
+    var today = ymdDash();
+    var keep = [];
+    pool.items.forEach(function (x) {
+      if (x.hit && x.hit.date < today) pool.arch.push(x);
+      else keep.push(x);
+    });
+    pool.items = keep;
+
+    if (pool.items.length > TRACK_MAX) {
+      var drop = pool.items.filter(function (x) { return !x.hit; })
+        .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; })
+        .slice(0, pool.items.length - TRACK_MAX);
+      var ids = {};
+      drop.forEach(function (x) { ids[x.code + '|' + x.date] = 1; pool.arch.push(x); });
+      if (drop.length) {
+        pool.items = pool.items.filter(function (x) { return !ids[x.code + '|' + x.date]; });
+      }
     }
-    if (!prevKey) return;
+    return pool;
+  }
 
-    var rec;
-    try { rec = JSON.parse(localStorage.getItem(prevKey)); } catch (e) { return; }
-    if (!rec || !rec.items || !rec.items.length) return;
+  /* 把今天跑出来的名单并进池；同一只票连续入选只更新一条，不重复占位 */
+  function addPicks(pool, picked) {
+    var today = ymdDash();
+    var idx = {};
+    pool.items.forEach(function (x) { idx[x.code] = x; });
 
-    fetchQuotes(rec.items.map(function (x) { return x.code; })).then(function (q) {
-      var rows = rec.items.map(function (x) {
-        var cur = q[x.code];
-        if (!cur || !cur.price) return null;
-        var chg = (cur.price - x.price) / x.price * 100;
-        var hitStop = cur.price <= x.stop;
-        var hitTgt = cur.price >= x.target;
-        var status = hitStop ? '<b class="neg">已破止损</b>' : hitTgt ? '<b class="pos">已达目标</b>' : '持有中';
-        return '<div class="track-chip">' + esc(x.name) + ' <b class="' + cls(chg) + '">' + pctText(chg) + '</b>' +
-          ' · ' + status + '</div>';
-      }).filter(Boolean);
-      if (!rows.length) return;
+    (picked || []).forEach(function (it) {
+      if (!it || !it.code) return;
+      var p = it.plan || {};
+      var old = idx[it.code];
+      if (old) {
+        old.dates = old.dates || [old.date];
+        if (old.dates.indexOf(today) < 0) old.dates.push(today);
+        old.lastDate = today;
+        old.name = it.name || old.name;
+        /* 涨幅基准沿用首次入选价，止损/目标跟着最新结构走 */
+        if (p.stop != null) old.stop = p.stop;
+        if (p.target1 != null) old.target = p.target1;
+        if (p.buyLo != null) old.buyLo = p.buyLo;
+        if (p.buyHi != null) old.buyHi = p.buyHi;
+        if (it.score && it.score.total != null) old.score = it.score.total;
+      } else {
+        var rec = {
+          code: it.code, name: it.name, date: today, lastDate: today, dates: [today],
+          price: it.price, buyLo: p.buyLo, buyHi: p.buyHi,
+          stop: p.stop, target: p.target1,
+          score: it.score ? it.score.total : null, hit: null,
+        };
+        pool.items.push(rec);
+        idx[it.code] = rec;
+      }
+    });
+    return pool;
+  }
+
+  function trackChip(x) {
+    var st, stCls = '';
+    if (x.hit) {
+      st = (x.hit.type === 'target' ? '已达目标' : '已破止损') + ' · 收盘确认，明日移出';
+      stCls = x.hit.type === 'target' ? ' tgt' : ' stp';
+    } else if (x.warnHit) {
+      st = (x.warnHit === 'target' ? '盘中达目标' : '盘中破止损') + '，待收盘确认';
+      stCls = x.warnHit === 'target' ? ' tgt' : ' stp';
+    } else {
+      st = '持有中';
+    }
+    var sub = [];
+    if (x.dates && x.dates.length > 1) sub.push('入选 ' + x.dates.length + ' 日');
+    if (x.cur != null) sub.push('现价 ' + n2(x.cur));
+    if (x.stop != null) sub.push('止损 ' + n2(x.stop));
+    if (x.target != null) sub.push('目标 ' + n2(x.target));
+    var tip = x.name + '（' + x.code + '）  入选价 ' + n2(x.price) + '  ' + sub.join('  ');
+    return '<div class="track-chip' + stCls + '" title="' + esc(tip) + '">' +
+      '<span class="tc-name">' + esc(x.name) + '</span>' +
+      '<b class="' + cls(x.chg) + '">' + pctText(x.chg) + '</b>' +
+      '<span class="tc-st">' + st + '</span></div>';
+  }
+
+  function renderTrack() {
+    var today = ymdDash();
+    var pool = prunePool(seedPoolFromHist(loadPool()));
+    /* state.result 可能是昨天的（页面跨午夜没关），只有当天算出来的才记入池 */
+    if (state.result && state.result.picked && state.result.picked.length) {
+      var rday = state.result.ts ? ymdDash(new Date(state.result.ts)) : today;
+      if (rday === today) addPicks(pool, state.result.picked);
+    }
+    var items = pool.items.slice();
+    var sess = Feeds.session();
+    var basisDay = refDay();
+
+    function paint() {
+      var arch = pool.arch || [];
+      var done = arch.filter(function (x) { return x.hit; });
+      var win = done.filter(function (x) { return x.hit.type === 'target'; }).length;
+      var los = done.filter(function (x) { return x.hit.type === 'stop'; }).length;
+      var todayN = items.filter(function (x) { return x.date === today; }).length;
+
       $('#trackBar').style.display = '';
-      $('#trackTitle').textContent = rec.date + ' 入选标的今日表现';
-      $('#trackHint').textContent = '按入选时价格计算，非成交价';
-      $('#trackItems').innerHTML = rows.join('');
+      $('#trackTitle').textContent = '入选跟踪 · 池内 ' + items.length + ' 只' +
+        (todayN ? '（今日入选 ' + todayN + '）' : '');
+
+      var hints = [];
+      if (done.length) hints.push('已了结 ' + done.length + ' 只（止盈 ' + win + ' / 止损 ' + los + '）');
+      hints.push('按入选价计涨跌 · 破止损/达目标以收盘价确认，当日保留、次日移出');
+      if (sess.state === 'live') hints.push('盘中仅提示，不作确认');
+      $('#trackHint').textContent = hints.join(' · ');
+
+      if (!items.length) {
+        $('#trackItems').innerHTML =
+          '<div class="track-empty">池子是空的：跑一次选股，入选的票会自动进来，之后每天跟踪，直到破止损或达目标。</div>';
+        return;
+      }
+
+      var groups = {};
+      items.forEach(function (x) { (groups[x.date] = groups[x.date] || []).push(x); });
+      var days = Object.keys(groups).sort().reverse();
+
+      $('#trackItems').innerHTML = days.map(function (d) {
+        var list = groups[d].slice().sort(function (a, b) {
+          return (a.hit ? 1 : 0) - (b.hit ? 1 : 0);
+        });
+        return '<div class="track-group">' +
+          '<div class="track-day"><span class="track-day-tag">' + d.slice(5) +
+            (d === today ? ' · 今日' : '') + '</span>' +
+            '<span class="track-day-n">' + list.length + ' 只</span></div>' +
+          '<div class="track-items-inner">' + list.map(trackChip).join('') + '</div></div>';
+      }).join('');
+    }
+
+    if (!items.length) { paint(); savePool(pool); return; }
+
+    fetchQuotes(items.map(function (x) { return x.code; })).then(function (q) {
+      var canConfirm = sess.state !== 'live';   /* 盘中只用实时价提示，不落状态 */
+      items.forEach(function (x) {
+        var cur = q[x.code];
+        if (!cur || !cur.price) { x.cur = null; x.chg = null; return; }
+        x.cur = cur.price;
+        x.chg = (x.cur - x.price) / x.price * 100;
+        if (x.hit) return;
+        var broken = x.stop != null && x.cur <= x.stop;
+        var reached = x.target != null && x.cur >= x.target;
+        if (!broken && !reached) { x.warnHit = null; return; }
+        if (canConfirm) {
+          x.hit = {
+            type: broken ? 'stop' : 'target',
+            date: today,            /* 确认日（发现日）：当天保留，次日移除 */
+            basisDate: basisDay,    /* 实际用于判定的收盘日 */
+            px: x.cur,
+            pct: x.chg,
+          };
+          x.warnHit = null;
+        } else {
+          x.warnHit = broken ? 'stop' : 'target';
+        }
+      });
+      prunePool(pool);
+      items = pool.items.slice();
+      paint();
+      savePool(pool);
     });
   }
 

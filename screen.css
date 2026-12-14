@@ -172,16 +172,34 @@ details.caliber[open] summary{border-bottom:1px solid var(--line)}
 .caliber-body b{color:var(--text)}
 .caliber-body code{background:#f1f3f5;padding:1px 5px;border-radius:3px;font-size:11.5px;font-family:ui-monospace,Menlo,monospace}
 
-/* 昨日追踪 */
+/* 入选跟踪池（2026-12-14 改为跨日累计） */
 .track-bar{
   background:#fff;border:1px solid var(--line);border-radius:var(--radius);
   padding:13px 16px;margin-bottom:22px;font-size:12.5px;box-shadow:var(--shadow);
 }
-.track-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px}
+.track-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:4px;flex-wrap:wrap}
 .track-title{font-weight:600;font-size:13px}
-.track-items{display:flex;gap:8px;flex-wrap:wrap}
-.track-chip{padding:4px 9px;border-radius:6px;background:#f8f9fa;border:1px solid #f1f3f5;font-size:11.5px;font-variant-numeric:tabular-nums}
+.track-bar .hint{font-size:11px;line-height:1.6;color:#868e96}
+.track-items{display:block}
+.track-group{margin-top:10px}
+.track-group:first-child{margin-top:6px}
+.track-day{display:flex;align-items:center;gap:7px;margin-bottom:6px}
+.track-day-tag{font-size:11px;font-weight:600;color:#868e96;letter-spacing:.02em}
+.track-day-n{font-size:10.5px;color:#adb5bd}
+.track-items-inner{display:flex;gap:8px;flex-wrap:wrap}
+.track-chip{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:4px 9px;border-radius:6px;background:#f8f9fa;border:1px solid #f1f3f5;
+  font-size:11.5px;font-variant-numeric:tabular-nums;
+}
 .track-chip b{font-weight:600}
+.track-chip .tc-name{font-weight:600;color:#343a40}
+.track-chip .tc-st{color:#868e96;font-size:11px}
+.track-chip.tgt{background:#f1f8f3;border-color:#d3ecdb}
+.track-chip.tgt .tc-st{color:#2b6a41}
+.track-chip.stp{background:#fdf1f0;border-color:#f5d6d3}
+.track-chip.stp .tc-st{color:#9c3730}
+.track-empty{font-size:12px;color:#868e96;padding:6px 0 2px;line-height:1.7}
 
 /* 数据基准提示条：说明这份榜单是盘中实时还是上一交易日收盘 */
 .basis-bar{
